@@ -26,7 +26,9 @@ Eitaa channel ──(TL-over-HTTPS, self account)──▶ Cloudflare Worker (cr
   caption (`sendMediaGroup`, up to 10 items per group; Bale groups support photo/video only).
 - **Edit & delete sync** — a per-channel mirror map (`hmap:<chid>` in KV) tracks mirrored
   messages; each tick `channels.getMessages` re-checks them and applies `editMessageText` /
-  `editMessageCaption` / `deleteMessage` in Bale (Bale's 48h deletion window applies).
+  `editMessageCaption` / `deleteMessage` in Bale. Bale's `deleteMessage` defaults to a 48h
+  deletion window, but a bot holding `can_delete_messages` in the channel (i.e. a channel
+  admin bot — the usual setup here) may delete any message ([docs](https://docs.bale.ai/#deletemessage)).
 - **State** (Eitaa session, per-channel cursors, big-file staging jobs, mirror map) lives in
   Workers KV.
 - **Setup wizard** (Persian, RTL) served at the Worker URL: log in with the Eitaa account
