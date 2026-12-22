@@ -83,8 +83,9 @@ function installFetch() {
     const u = String(url);
     if (/eitaa\.(ir|com)/.test(u)) {
       if (!eitaaQueue.length) throw new Error('unexpected Eitaa call: ' + u);
-      const item = eitaaQueue.shift();
+      let item = eitaaQueue.shift();
       if (item instanceof Error) throw item;
+      if (typeof item === 'function') item = await item(); // gated/slow response
       return new Response(item, { status: 200 });
     }
     if (u.includes('tapi.bale.ai')) {
@@ -417,4 +418,50 @@ test('delete sync: deleted Eitaa messages are deleted from Bale', async () => {
   assert.deepEqual(ids, [100, 200, 201]);
   const hmap = JSON.parse(env._store.get('hmap:c1') || '{}');
   assert.deepEqual(hmap, {});
+});
+
+test('acquireTickLock: a fresh lock blocks, a stale lock is taken over', async () => {
+  const env = mockEnv({});
+  assert.equal(await W.acquireTickLock(env), true);
+  assert.equal(await W.acquireTickLock(env), false, 'second acquire is blocked');
+  await W.releaseTickLock(env);
+  assert.equal(await W.acquireTickLock(env), true, 'after release the lock is free');
+  await W.releaseTickLock(env);
+  env._store.set('lock:tick', String(Date.now() - 10 * 60 * 1000)); // crashed tick
+  assert.equal(await W.acquireTickLock(env), true, 'stale lock is taken over');
+  await W.releaseTickLock(env);
+});
+
+test('overlapping ticks cannot double-send media (tick lock regression)', async () => {
+  const env = mockEnv({ 'cfg:state': JSON.stringify(baseState()) });
+  let release;
+  const gate = new Promise((res) => {
+    release = res;
+  });
+  let tick2Downloaded = false;
+  eitaaQueue = [
+    hexToBytes(ref.responses.messages), // tick1: getHistory → text + photo
+    async () => {
+      await gate; // tick1 stalls inside the photo download…
+      return encUploadFileResponse(new Uint8Array(12345).fill(7));
+    },
+    hexToBytes(ref.responses.messages), // tick2: getHistory sees the same messages
+    hexToBytes(ref.responses.messages), // tick1's edit-check (no changes)
+    async () => {
+      tick2Downloaded = true; // only reachable if the lock fails to stop tick2
+      return encUploadFileResponse(new Uint8Array(12345).fill(9));
+    },
+  ];
+  const t1 = W.runTick(env, {});
+  await new Promise((res) => setTimeout(res, 30)); // let tick1 reach the gate
+  const t2 = await W.runTick(env, {}); // overlapping tick runs to completion first
+  assert.equal(baleCalls.filter((c) => c.method === 'sendPhoto').length, 0, 'no photo delivered yet');
+  assert.equal(baleCalls.filter((c) => c.method === 'sendMessage').length, 1, 'only tick1 sent the text');
+  assert.ok(JSON.stringify(t2.notes || []).includes('تکراری'), 'tick2 explains it skipped to avoid duplicates');
+  release();
+  await t1;
+  assert.equal(tick2Downloaded, false, 'tick2 never even downloaded the photo');
+  assert.equal(baleCalls.filter((c) => c.method === 'sendPhoto').length, 1, 'exactly one photo delivered overall');
+  assert.equal(baleCalls.filter((c) => c.method === 'sendMessage').length, 1, 'exactly one text delivered overall');
+  assert.equal(env._store.get('cur:c1'), '11');
 });

@@ -76,5 +76,7 @@ export {
   normalizeChunkSize,
   loadState,
   saveState,
+  acquireTickLock,
+  releaseTickLock,
   handleApi,
 };

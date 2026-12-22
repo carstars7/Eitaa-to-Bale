@@ -101,6 +101,52 @@ async function pushStatus(env, obj) {
   }
 }
 
+/* ---------------- tick lock ----------------
+ * Cron invocations are NOT serialized by the runtime: when a tick runs longer
+ * than 60s (large media), the next tick would start in parallel, see the same
+ * messages above the cursor and send them twice. A short-lived KV lock makes
+ * overlapping ticks skip instead. It is only written on ticks that actually
+ * have work (KV free plan: 1,000 writes/day).
+ */
+const TICK_LOCK = 'lock:tick';
+const LOCK_TTL_MS = 5 * 60 * 1000;
+const LOCK_REFRESH_MS = 2 * 60 * 1000;
+let _lockHeldSince = 0;
+
+async function acquireTickLock(env) {
+  const now = Date.now();
+  try {
+    const raw = await env.MIRROR.get(TICK_LOCK);
+    if (raw && now - (Number(raw) || 0) < LOCK_TTL_MS) return false;
+    await env.MIRROR.put(TICK_LOCK, String(now), { expirationTtl: Math.ceil(LOCK_TTL_MS / 1000) + 60 });
+    _lockHeldSince = now;
+    return true;
+  } catch (e) {
+    return true; // KV hiccups must never stop the mirror
+  }
+}
+
+async function touchTickLock(env) {
+  if (!_lockHeldSince) return;
+  const now = Date.now();
+  if (now - _lockHeldSince < LOCK_REFRESH_MS) return;
+  _lockHeldSince = now;
+  try {
+    await env.MIRROR.put(TICK_LOCK, String(now), { expirationTtl: Math.ceil(LOCK_TTL_MS / 1000) + 60 });
+  } catch (e) {
+    /* ignore */
+  }
+}
+
+async function releaseTickLock(env) {
+  _lockHeldSince = 0;
+  try {
+    await env.MIRROR.delete(TICK_LOCK);
+  } catch (e) {
+    /* ignore */
+  }
+}
+
 /* ---------------- entity resolution ---------------- */
 
 function parseEitaaUsername(input) {
@@ -435,7 +481,14 @@ async function sendMediaAction(env, session, state, ch, action, subBudget, notes
         r = await mediaStreamSend(env, session, state, action, fields, file, subBudget, notes);
       }
       if (out && r) out.push(r);
-      for (const t of overflow) await baleSendText(token, ch.bale, t, subBudget, null, out);
+      for (const t of overflow) {
+        try {
+          await baleSendText(token, ch.bale, t, subBudget, null, out);
+        } catch (e2) {
+          // media is already delivered — a tail failure must not re-send it
+          notes.push('خطا در ارسال ادامه‌ی متن: ' + (e2 && e2.message));
+        }
+      }
       return r;
     } catch (e) {
       if (e instanceof BaleError && e.isParseError && attempt === 0) {
@@ -614,7 +667,9 @@ async function processMessage(env, session, state, ch, msg, subBudget, notes, op
   const actions = planMessage(msg);
   const out = [];
   let mediaActions = 0;
-  for (const action of actions) {
+  for (let ai = 0; ai < actions.length; ai++) {
+    const action = actions[ai];
+    try {
     if (action.type === 'text') {
       if (opts.noText) continue;
       await baleSendText(state.baleToken, ch.bale, renderEntities(action.text, action.entities), subBudget, null, out);
@@ -640,6 +695,13 @@ async function processMessage(env, session, state, ch, msg, subBudget, notes, op
         continue; // cursor still advances; job finishes on later ticks
       }
       await sendMediaAction(env, session, state, ch, action, subBudget, notes, out);
+    }
+    } catch (e) {
+      // Only the FIRST action failing retries the unit (nothing sent yet).
+      // A later failure must not re-send the earlier, already-delivered parts.
+      if (ai === 0) throw e;
+      notes.push('خطا در ارسال بخشی از پیام ' + msg.id + ': ' + (e && e.message));
+      await pushLog(env, 'msg part ' + ch.eitaa + '/' + msg.id + ': ' + (e && e.message), true);
     }
   }
   const ids = out.map((r) => (r && r.message_id) != null ? r.message_id : null).filter((x) => x != null);
@@ -692,39 +754,56 @@ async function processAlbum(env, session, state, ch, msgs, subBudget, notes) {
     return entry;
   }
 
-  // 1) non-groupable members (GIF, audio, notice, oversized photos) — no caption
-  for (const m of others) {
-    const plan = planMedia(m);
-    if (plan && plan.type === 'notice') {
-      const out = [];
-      await baleSendText(state.baleToken, ch.bale, plan.text, subBudget, null, out);
-      for (const r of out) if (r && r.message_id != null) entry.b[String(m.id)].push(r.message_id);
-    } else if (plan && plan.method) {
-      const out = [];
-      await sendMediaAction(env, session, state, ch, { ...plan, caption: '', entities: null, msgId: m.id }, subBudget, notes, out, true);
-      for (const r of out) if (r && r.message_id != null) entry.b[String(m.id)].push(r.message_id);
-    }
-    // pure-text members: their text becomes the album caption or an extra text below
-  }
-
-  // 2) the media groups (max 10 items per Bale media group)
+  // 1) the media groups first (max 10 items per Bale media group) — primary content.
+  //    Sending them before the loose members keeps retries idempotent: if the group
+  //    send fails, nothing else has been delivered yet and the unit can retry clean.
   const groups = [];
   for (let i = 0; i < items.length; i += 10) groups.push(items.slice(i, i + 10));
   for (let gi = 0; gi < groups.length; gi++) {
     const cap = gi === 0 && captionMsg ? renderEntities(captionMsg.message || '', captionMsg.entities).slice(0, 4000) : '';
-    const ids = await sendAlbumGroup(env, session, state, ch, groups[gi], cap, subBudget, notes);
-    groups[gi].forEach((it, i) => {
-      const bid = ids && ids[i] != null ? ids[i] : 0;
-      if (bid) entry.b[String(it.msg.id)].push(bid);
-    });
-    if (gi === 0 && ids && ids[0] != null) entry.cb = ids[0];
+    try {
+      const ids = await sendAlbumGroup(env, session, state, ch, groups[gi], cap, subBudget, notes);
+      groups[gi].forEach((it, i) => {
+        const bid = ids && ids[i] != null ? ids[i] : 0;
+        if (bid) entry.b[String(it.msg.id)].push(bid);
+      });
+      if (gi === 0 && ids && ids[0] != null) entry.cb = ids[0];
+    } catch (e) {
+      if (gi === 0) throw e; // main group failed → retry whole unit (nothing else sent yet)
+      notes.push('خطا در ارسال بخشی از آلبوم: ' + (e && e.message)); // never re-send group 0
+      await pushLog(env, 'album part: ' + (e && e.message), true);
+    }
   }
 
-  // 3) leftover texts of non-caption members
+  // 2) non-groupable members (GIF, audio, notice, oversized photos) — best effort
+  for (const m of others) {
+    const plan = planMedia(m);
+    try {
+      if (plan && plan.type === 'notice') {
+        const out = [];
+        await baleSendText(state.baleToken, ch.bale, plan.text, subBudget, null, out);
+        for (const r of out) if (r && r.message_id != null) entry.b[String(m.id)].push(r.message_id);
+      } else if (plan && plan.method) {
+        const out = [];
+        await sendMediaAction(env, session, state, ch, { ...plan, caption: '', entities: null, msgId: m.id }, subBudget, notes, out, true);
+        for (const r of out) if (r && r.message_id != null) entry.b[String(m.id)].push(r.message_id);
+      }
+      // pure-text members: their text becomes the album caption or an extra text below
+    } catch (e) {
+      notes.push('خطا در ارسال بخشی از آلبوم («' + (plan && plan.filename) + '»): ' + (e && e.message));
+      await pushLog(env, 'album member ' + m.id + ': ' + (e && e.message), true);
+    }
+  }
+
+  // 3) leftover texts of non-caption members — best effort
   for (const m of extraTexts) {
-    const out = [];
-    await baleSendText(state.baleToken, ch.bale, renderEntities(m.message || '', m.entities), subBudget, null, out);
-    for (const r of out) if (r && r.message_id != null) entry.b[String(m.id)].push(r.message_id);
+    try {
+      const out = [];
+      await baleSendText(state.baleToken, ch.bale, renderEntities(m.message || '', m.entities), subBudget, null, out);
+      for (const r of out) if (r && r.message_id != null) entry.b[String(m.id)].push(r.message_id);
+    } catch (e) {
+      notes.push('خطا در ارسال متن تکمیلی آلبوم: ' + (e && e.message));
+    }
   }
   return entry;
 }
@@ -822,7 +901,7 @@ async function albumStreamSend(env, session, state, ch, fields, files, subBudget
 
 /* ---------------- channel tick ---------------- */
 
-async function processChannel(env, session, state, ch, subBudget, notes) {
+async function processChannel(env, session, state, ch, subBudget, notes, acquire) {
   if (!ch.resolved) {
     ch.resolved = await resolveChannel(env, session, ch, subBudget);
     if (ch.resolved.title) ch.title = ch.resolved.title;
@@ -833,6 +912,7 @@ async function processChannel(env, session, state, ch, subBudget, notes) {
   let cursor = Number((await env.MIRROR.get(cursorKey)) || 0);
 
   const collected = [];
+  const collectedIds = new Set();
   let reachedCursor = false;
   let offsetId = 0;
   for (let page = 0; page < 6 && subBudget.external > 4; page++) {
@@ -845,7 +925,11 @@ async function processChannel(env, session, state, ch, subBudget, notes) {
     let minId = Infinity;
     for (const m of msgs) {
       if (m.id < minId) minId = m.id;
-      if (m.id > cursor) collected.push(m);
+      // dedup: overlapping page boundaries must never enqueue a message twice
+      if (m.id > cursor && !collectedIds.has(m.id)) {
+        collected.push(m);
+        collectedIds.add(m.id);
+      }
     }
     if (minId <= cursor || msgs.length < 100) {
       reachedCursor = true;
@@ -869,10 +953,18 @@ async function processChannel(env, session, state, ch, subBudget, notes) {
   }
   let hmapDirty = false;
 
+  if (collected.length && acquire && !(await acquire())) {
+    // another (slower) invocation is still mirroring this data — skip so the
+    // same messages are not sent twice; its cursor write will cover them.
+    notes.push('اجرای قبلی هنوز در حال پردازش است — برای جلوگیری از ارسال تکراری، این نوبت رد شد');
+    return cursor;
+  }
+
   const fails = await loadFails(env);
   const units = groupUnits(collected);
   for (const unit of units) {
     if (subBudget.external <= 2) break;
+    await touchTickLock(env);
     const failKey = ch.id + ':' + unit.msgs[0].id;
     try {
       const rec = unit.gid && unit.msgs.length > 1
@@ -1055,10 +1147,18 @@ async function runTick(env, opts) {
     await saveState(env, state);
   };
 
+  let lockHeld = false;
+  const acquire = async () => {
+    if (lockHeld) return true;
+    lockHeld = await acquireTickLock(env);
+    return lockHeld;
+  };
+
   try {
     // 1) resume a staged big-file job if any
     const job = await loadJob(env);
     if (job) {
+      if (!(await acquire())) return { skipped: 'locked' };
       const ch = (state.channels || []).find((c) => c.id === job.chId);
       if (!ch) {
         await saveJob(env, null);
@@ -1077,7 +1177,7 @@ async function runTick(env, opts) {
       if (subBudget.external <= 3) break;
       if (!state.baleToken) break;
       try {
-        await processChannel(env, session, state, ch, subBudget, notes);
+        await processChannel(env, session, state, ch, subBudget, notes, acquire);
       } catch (e) {
         const msg = String((e && e.message) || e);
         notes.push('خطا در کانال ' + ch.eitaa + ': ' + msg);
@@ -1100,6 +1200,8 @@ async function runTick(env, opts) {
   } catch (e) {
     await pushStatus(env, { ok: false, error: String((e && e.message) || e) });
     throw e;
+  } finally {
+    if (lockHeld) await releaseTickLock(env);
   }
   return { notes };
 }
