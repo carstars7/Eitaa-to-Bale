@@ -30,7 +30,8 @@ Eitaa channel ──(TL-over-HTTPS, self account)──▶ Cloudflare Worker (cr
   deletion window, but a bot holding `can_delete_messages` in the channel (i.e. a channel
   admin bot — the usual setup here) may delete any message ([docs](https://docs.bale.ai/#deletemessage)).
 - **State** (Eitaa session, per-channel cursors, big-file staging jobs, mirror map) lives in
-  Workers KV.
+  Workers KV. A short-lived KV tick lock keeps overlapping cron runs from ever sending the
+  same message twice (a slow media tick can outlast the 60s cron interval).
 - **Setup wizard** (Persian, RTL) served at the Worker URL: log in with the Eitaa account
   (code arrives in the Eitaa app; two-step passwords are computed in the browser), paste the
   Bale bot token, pair channels. The wizard also protects itself with a PIN / `SETUP_KEY`.
