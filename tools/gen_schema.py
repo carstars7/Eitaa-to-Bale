@@ -100,7 +100,9 @@ def main():
         "auth.sendCode", "auth.signIn", "auth.signUp", "auth.checkPassword",
         "auth.logOut", "account.getPassword", "contacts.resolveUsername",
         "messages.getHistory", "upload.getFile", "users.getUsers",
+        "channels.getMessages", "messages.getMessages",
         "inputPeerChannel", "inputPeerChat", "inputPeerUser", "inputPeerEmpty",
+        "inputChannel", "inputChannelEmpty", "inputMessageID",
         "inputUserSelf", "inputPhotoFileLocation", "inputDocumentFileLocation",
         "inputCheckPasswordSRP",
     ]

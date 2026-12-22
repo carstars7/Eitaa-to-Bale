@@ -187,6 +187,44 @@ function encGetHistory(peer, opts) {
   return w.out();
 }
 
+function encInputChannel(peer) {
+  const w = new TlWriter(24);
+  if (peer.kind === 'channel') {
+    w.u32(TL_IDS.inputChannel);
+    w.i64(BigInt(peer.id));
+    w.i64(BigInt(peer.access_hash || 0));
+  } else {
+    w.u32(TL_IDS.inputChannelEmpty);
+  }
+  return w.out();
+}
+
+function encInputMessageIds(ids) {
+  const w = new TlWriter(8 + ids.length * 12);
+  w.u32(TL_VECTOR_ID);
+  w.i32(ids.length);
+  for (const id of ids) {
+    w.u32(TL_IDS.inputMessageID);
+    w.i32(Number(id) | 0);
+  }
+  return w.out();
+}
+
+function encGetChannelMessages(peer, ids) {
+  const w = new TlWriter(32 + ids.length * 12);
+  w.u32(TL_IDS['channels.getMessages']);
+  w.raw(encInputChannel(peer));
+  w.raw(encInputMessageIds(ids));
+  return w.out();
+}
+
+function encGetMessages(ids) {
+  const w = new TlWriter(16 + ids.length * 12);
+  w.u32(TL_IDS['messages.getMessages']);
+  w.raw(encInputMessageIds(ids));
+  return w.out();
+}
+
 function encInputFileLocation(loc) {
   const w = new TlWriter(160);
   if (loc.kind === 'photo') {

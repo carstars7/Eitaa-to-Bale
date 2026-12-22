@@ -20,8 +20,15 @@ Eitaa channel ──(TL-over-HTTPS, self account)──▶ Cloudflare Worker (cr
   over HTTPS (`eitaaObject{token, imei, packed_data, layer, flags}` envelopes), so a small
   custom client runs fine inside a Worker. No Telegram libraries, no web-page scraping.
 - **Send to Bale** with the Bale Bot API (`sendPhoto` / `sendVideo` / `sendAnimation` /
-  `sendDocument` / `sendAudio` / `sendVoice` / `sendMessage`), media streamed multipart.
-- **State** (Eitaa session, per-channel cursors, big-file staging jobs) lives in Workers KV.
+  `sendDocument` / `sendAudio` / `sendVoice` / `sendMessage` / `sendMediaGroup`), media
+  streamed multipart.
+- **Albums** (grouped photos/videos) are forwarded as a single Bale media group with one
+  caption (`sendMediaGroup`, up to 10 items per group; Bale groups support photo/video only).
+- **Edit & delete sync** — a per-channel mirror map (`hmap:<chid>` in KV) tracks mirrored
+  messages; each tick `channels.getMessages` re-checks them and applies `editMessageText` /
+  `editMessageCaption` / `deleteMessage` in Bale (Bale's 48h deletion window applies).
+- **State** (Eitaa session, per-channel cursors, big-file staging jobs, mirror map) lives in
+  Workers KV.
 - **Setup wizard** (Persian, RTL) served at the Worker URL: log in with the Eitaa account
   (code arrives in the Eitaa app; two-step passwords are computed in the browser), paste the
   Bale bot token, pair channels. The wizard also protects itself with a PIN / `SETUP_KEY`.

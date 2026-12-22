@@ -91,7 +91,10 @@ function installFetch() {
       const method = u.split('/').pop();
       const bodyBytes = opts && opts.body ? new Uint8Array(await new Response(opts.body).arrayBuffer()) : new Uint8Array(0);
       baleCalls.push({ method, body: bodyBytes });
-      return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
+      const result = method === 'sendMediaGroup'
+        ? Array.from({ length: 10 }, (_, i) => ({ message_id: 100 + i }))
+        : { message_id: 1 };
+      return new Response(JSON.stringify({ ok: true, result }), { status: 200 });
     }
     throw new Error('unexpected fetch: ' + u);
   };
@@ -126,6 +129,23 @@ function parseMultipart(bodyBytes) {
     fileSize = closeIdx - headEnd;
   }
   return { fields, fileName, fileSize };
+}
+
+/* full multipart parser: all fields + all file parts (name, filename, bytes) */
+function parseMultipartAll(bodyBytes) {
+  let s = '';
+  for (const b of bodyBytes) s += String.fromCharCode(b); // strict latin1
+  const fields = {};
+  for (const m of s.matchAll(/name="([^"]+)"\r\n\r\n([\s\S]*?)\r\n--/g)) {
+    fields[m[1]] = Buffer.from(m[2], 'latin1').toString('utf8');
+  }
+  const files = [];
+  for (const m of s.matchAll(/name="([^"]+)"; filename="([^"]*)"/g)) {
+    const headEnd = s.indexOf('\r\n\r\n', m.index) + 4;
+    const closeIdx = s.indexOf('\r\n--', headEnd);
+    files.push({ name: m[1], filename: m[2], size: closeIdx - headEnd, bytes: bodyBytes.subarray(headEnd, closeIdx) });
+  }
+  return { fields, files };
 }
 
 test('mirror tick: text + photo arrive in Bale, cursor advances', async () => {
@@ -304,4 +324,97 @@ test('planMessage classifies media types', () => {
   const pl = W.planMessage(pollMsg)[0];
   assert.equal(pl.type, 'notice');
   assert.ok(pl.text.includes('q?'));
+});
+
+test('groupUnits: albums stay together, singles stay apart', () => {
+  const mk = (id, gid) => ({ id, grouped_id: gid });
+  const units = W.groupUnits([mk(1, null), mk(2, 777), mk(3, 777), mk(4, 778), mk(5, null)]);
+  assert.equal(units.length, 4);
+  assert.deepEqual(units.map((u) => u.msgs.map((m) => m.id)), [[1], [2, 3], [4], [5]]);
+  assert.equal(units[1].gid, '777');
+});
+
+test('album: grouped photo + video become one sendMediaGroup with a single caption', async () => {
+  const env = mockEnv({ 'cfg:state': JSON.stringify(baseState()) });
+  eitaaQueue = [
+    hexToBytes(ref.responses.messagesAlbum), // getHistory → album of 2 (ids 30, 31)
+    encUploadFileResponse(new Uint8Array(12345).fill(7)), // photo chunk
+    encUploadFileResponse(new Uint8Array(300000).fill(3)), // video chunk
+  ];
+  await W.runTick(env, {});
+  const groupCalls = baleCalls.filter((c) => c.method === 'sendMediaGroup');
+  assert.equal(groupCalls.length, 1, 'exactly one media-group call');
+  assert.equal(baleCalls.length, 1, 'no stray individual sends');
+  const { fields, files } = parseMultipartAll(groupCalls[0].body);
+  const media = JSON.parse(fields.media);
+  assert.equal(media.length, 2);
+  assert.equal(media[0].type, 'photo');
+  assert.equal(media[0].media, 'attach://f0');
+  assert.equal(media[0].caption, 'کپشن');
+  assert.equal(media[1].type, 'video');
+  assert.equal(media[1].media, 'attach://f1');
+  assert.equal(media[1].caption, undefined);
+  assert.equal(fields.chat_id, '@balechan');
+  assert.deepEqual(files.map((f) => f.name), ['f0', 'f1']);
+  assert.equal(files[0].size, 12345);
+  assert.equal(files[1].size, 300000);
+  const hmap = JSON.parse(env._store.get('hmap:c1'));
+  assert.equal(hmap['30'].k, 'album');
+  assert.deepEqual(hmap['30'].b, [100]);
+  assert.deepEqual(hmap['31'].b, [101]);
+  assert.equal(hmap['30'].cb, 100);
+  assert.equal(hmap['30'].m, 'p:555');
+  assert.equal(hmap['31'].m, 'd:999');
+  assert.equal(env._store.get('cur:c1'), '31');
+});
+
+test('edit sync: text and album-caption edits reach Bale', async () => {
+  const env = mockEnv({
+    'cfg:state': JSON.stringify(baseState()),
+    'cur:c1': '31',
+    'hmap:c1': JSON.stringify({
+      '10': { e: 0, k: 'text', c: 10, cb: 100, b: [100], m: '' },
+      '30': { e: 0, k: 'album', c: 30, cb: 200, b: [200], m: 'p:555' },
+    }),
+  });
+  eitaaQueue = [
+    hexToBytes(ref.responses.messagesAlbum), // getHistory: nothing new (ids ≤ cursor)
+    hexToBytes(ref.responses.channelMessagesEdit), // edits for 10 and 30
+  ];
+  await W.runTick(env, {});
+  const texts = baleCalls.filter((c) => c.method === 'editMessageText');
+  assert.equal(texts.length, 1);
+  const tb = JSON.parse(Buffer.from(texts[0].body).toString('utf8'));
+  assert.equal(tb.message_id, 100);
+  assert.equal(tb.text, 'متن ویرایش‌شده');
+  const caps = baleCalls.filter((c) => c.method === 'editMessageCaption');
+  assert.equal(caps.length, 1);
+  const cb = JSON.parse(Buffer.from(caps[0].body).toString('utf8'));
+  assert.equal(cb.message_id, 200);
+  assert.equal(cb.caption, 'کپشن تازه');
+  const hmap = JSON.parse(env._store.get('hmap:c1'));
+  assert.equal(hmap['10'].e, 1700000500);
+  assert.equal(hmap['30'].e, 1700000600);
+});
+
+test('delete sync: deleted Eitaa messages are deleted from Bale', async () => {
+  const env = mockEnv({
+    'cfg:state': JSON.stringify(baseState()),
+    'cur:c1': '31',
+    'hmap:c1': JSON.stringify({
+      '10': { e: 0, k: 'text', c: 10, cb: 100, b: [100], m: '' },
+      '30': { e: 0, k: 'album', c: 30, cb: 200, b: [200, 201], m: 'p:555' },
+    }),
+  });
+  eitaaQueue = [
+    hexToBytes(ref.responses.messagesAlbum),
+    hexToBytes(ref.responses.channelMessagesDelete),
+  ];
+  await W.runTick(env, {});
+  const dels = baleCalls.filter((c) => c.method === 'deleteMessage');
+  assert.equal(dels.length, 3);
+  const ids = dels.map((c) => JSON.parse(Buffer.from(c.body).toString('utf8')).message_id).sort((a, b) => a - b);
+  assert.deepEqual(ids, [100, 200, 201]);
+  const hmap = JSON.parse(env._store.get('hmap:c1') || '{}');
+  assert.deepEqual(hmap, {});
 });

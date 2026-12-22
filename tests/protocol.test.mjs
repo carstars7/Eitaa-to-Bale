@@ -235,3 +235,65 @@ test('renderEntities produces Bale markdown', () => {
     '[see](https://x.ir) this'
   );
 });
+
+test('encGetChannelMessages matches PyEitaa', () => {
+  eqHex(
+    W.encGetChannelMessages({ kind: 'channel', id: '123456', access_hash: '789' }, [7, 8]),
+    ref.requests.getChannelMessages,
+    'getChannelMessages'
+  );
+});
+
+test('encGetMessages matches PyEitaa', () => {
+  eqHex(W.encGetMessages([7]), ref.requests.getMessages, 'getMessages');
+});
+
+test('encInputChannel matches PyEitaa', () => {
+  eqHex(W.encInputChannel({ kind: 'channel', id: '123456', access_hash: '789' }), ref.requests.inputChannel, 'inputChannel');
+  eqHex(W.encInputChannel({ kind: 'chat', id: '55' }), ref.requests.inputChannelEmpty, 'inputChannelEmpty');
+});
+
+test('decode messages.channelMessages (edit dates)', async () => {
+  const o = await W.tlDecodeResponse(hexToBytes(ref.responses.channelMessagesEdit));
+  const e = ref.expected.channelMessagesEdit;
+  assert.equal(o._, e._);
+  assert.equal(o.pts, e.pts);
+  assert.equal(o.messages.length, e.n);
+  const [m1, m2] = o.messages;
+  assert.equal(m1.id, e.m1_id);
+  assert.equal(m1.message, e.m1_text);
+  assert.equal(m1.edit_date, e.m1_edit_date);
+  assert.equal(m2.id, e.m2_id);
+  assert.equal(m2.message, e.m2_text);
+  assert.equal(m2.edit_date, e.m2_edit_date);
+  assert.equal(String(m2.grouped_id), e.m2_grouped);
+  assert.equal(m2.media._, e.m2_media);
+});
+
+test('decode messageEmpty inside channelMessages', async () => {
+  const o = await W.tlDecodeResponse(hexToBytes(ref.responses.channelMessagesDelete));
+  const e = ref.expected.channelMessagesDelete;
+  assert.equal(o._, e._);
+  assert.equal(o.messages.length, e.n);
+  assert.equal(o.messages[0]._, e.m1_);
+  assert.equal(o.messages[0].id, e.m1_id);
+  assert.equal(o.messages[1]._, e.m2_);
+  assert.equal(o.messages[1].id, e.m2_id);
+});
+
+test('decode messagesAlbum (grouped photo + video)', async () => {
+  const o = await W.tlDecodeResponse(hexToBytes(ref.responses.messagesAlbum));
+  const e = ref.expected.messagesAlbum;
+  assert.equal(o._, e._);
+  assert.equal(o.messages.length, e.n);
+  const [m1, m2] = o.messages;
+  assert.equal(m1.id, e.m1_id);
+  assert.equal(m1.message, e.m1_text);
+  assert.equal(String(m1.grouped_id), e.m1_grouped);
+  assert.equal(m1.media._, e.m1_media);
+  assert.equal(m2.id, e.m2_id);
+  assert.equal(String(m2.grouped_id), e.m2_grouped);
+  assert.equal(m2.media._, e.m2_media);
+  assert.equal(String(m2.media.document.id), e.m2_doc_id);
+  assert.equal(m2.media.document.size, e.m2_doc_size);
+});

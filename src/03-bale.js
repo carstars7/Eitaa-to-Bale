@@ -65,18 +65,21 @@ async function baleCall(token, method, params, subBudget, isForm) {
   throw new BaleError(0, 'unreachable', null);
 }
 
-/** Send a text message (Markdown attempted first, plain fallback). */
-async function baleSendText(token, chatId, text, subBudget, extra) {
+/** Send a text message (Markdown attempted first, plain fallback).
+ *  If `out` is an array, every sent message is pushed into it. */
+async function baleSendText(token, chatId, text, subBudget, extra, out) {
   const chunks = splitText(text, BALE_TEXT_LIMIT - 8);
   let first = null;
   for (const chunk of chunks) {
     try {
       const r = await baleCall(token, 'sendMessage', { chat_id: chatId, text: chunk, ...(extra || {}) }, subBudget);
       if (!first) first = r;
+      if (out) out.push(r);
     } catch (e) {
       if (e instanceof BaleError && e.isParseError) {
         const r = await baleCall(token, 'sendMessage', { chat_id: chatId, text: sanitizePlain(chunk), ...(extra || {}) }, subBudget);
         if (!first) first = r;
+        if (out) out.push(r);
       } else {
         throw e;
       }
@@ -85,14 +88,45 @@ async function baleSendText(token, chatId, text, subBudget, extra) {
   return first;
 }
 
+/* ---------------- edit / delete ---------------- */
+
+async function baleEditMessageText(token, chatId, messageId, text, subBudget) {
+  try {
+    return await baleCall(token, 'editMessageText', { chat_id: chatId, message_id: messageId, text }, subBudget);
+  } catch (e) {
+    if (e instanceof BaleError && e.isParseError) {
+      return await baleCall(token, 'editMessageText', { chat_id: chatId, message_id: messageId, text: sanitizePlain(text) }, subBudget);
+    }
+    throw e;
+  }
+}
+
+async function baleEditMessageCaption(token, chatId, messageId, caption, subBudget) {
+  try {
+    return await baleCall(token, 'editMessageCaption', { chat_id: chatId, message_id: messageId, caption }, subBudget);
+  } catch (e) {
+    if (e instanceof BaleError && e.isParseError) {
+      return await baleCall(token, 'editMessageCaption', { chat_id: chatId, message_id: messageId, caption: sanitizePlain(caption) }, subBudget);
+    }
+    throw e;
+  }
+}
+
+async function baleDeleteMessage(token, chatId, messageId, subBudget) {
+  return await baleCall(token, 'deleteMessage', { chat_id: chatId, message_id: messageId }, subBudget);
+}
+
 /* ---------------- multipart streaming upload ---------------- */
 
 /**
- * Build a multipart/form-data body with a streamed file part.
- * Returns {stream, length, boundary, write(chunk), end(), abort(err)}.
- * fields: {name: stringValue}.  file: {field, filename, mime, size}.
+ * Build a multipart/form-data body with one or more streamed file parts.
+ * Returns {stream, length, boundary, write(chunk), nextFile(), end(), abort(err)}.
+ * fields: {name: stringValue}.  files: [{field, filename, mime, size}] (or a
+ * single file object). The caller writes the bytes of file 0, calls nextFile(),
+ * writes file 1, ... then end().
  */
-function baleMultipartBody(fields, file) {
+function baleMultipartBody(fields, filesIn) {
+  const files = Array.isArray(filesIn) ? filesIn : [filesIn];
   const enc = new TextEncoder();
   const boundary = '----Eitaa2Bale' + Math.random().toString(16).slice(2) + Date.now().toString(16);
   const parts = [];
@@ -100,23 +134,28 @@ function baleMultipartBody(fields, file) {
     if (value == null || value === '') continue;
     parts.push(enc.encode('--' + boundary + '\r\nContent-Disposition: form-data; name="' + name + '"\r\n\r\n' + value + '\r\n'));
   }
-  const asciiName = String(file.filename || 'file').replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '_');
-  const encodedName = encodeURIComponent(String(file.filename || 'file'));
-  const head = enc.encode(
-    '--' + boundary + '\r\nContent-Disposition: form-data; name="' + file.field + '"; filename="' + asciiName + '"; filename*=UTF-8\'\'' + encodedName +
-    '\r\nContent-Type: ' + (file.mime || 'application/octet-stream') + '\r\n\r\n'
-  );
+  const heads = files.map((file) => {
+    const asciiName = String(file.filename || 'file').replace(/[^\x20-\x7e]/g, '_').replace(/"/g, '_');
+    const encodedName = encodeURIComponent(String(file.filename || 'file'));
+    return enc.encode(
+      '--' + boundary + '\r\nContent-Disposition: form-data; name="' + file.field + '"; filename="' + asciiName + '"; filename*=UTF-8\'\'' + encodedName +
+      '\r\nContent-Type: ' + (file.mime || 'application/octet-stream') + '\r\n\r\n'
+    );
+  });
   const tail = enc.encode('\r\n--' + boundary + '--\r\n');
-  let length = head.length + tail.length;
+  let length = tail.length;
   for (const p of parts) length += p.length;
-  length += file.size;
+  for (const h of heads) length += h.length;
+  length += (files.length - 1) * 2; // CRLF joining file parts
+  for (const f of files) length += f.size;
 
   let ctl = null;
+  let fileIndex = 0;
   const stream = new ReadableStream({
     start(c) {
       ctl = c;
       for (const p of parts) c.enqueue(p);
-      c.enqueue(head);
+      c.enqueue(heads[0]);
     },
   });
   return {
@@ -125,6 +164,12 @@ function baleMultipartBody(fields, file) {
     boundary,
     write(chunk) {
       ctl.enqueue(chunk);
+    },
+    nextFile() {
+      fileIndex++;
+      if (fileIndex >= files.length) return;
+      ctl.enqueue(enc.encode('\r\n'));
+      ctl.enqueue(heads[fileIndex]);
     },
     end() {
       ctl.enqueue(tail);
@@ -141,9 +186,10 @@ function baleMultipartBody(fields, file) {
 }
 
 /**
- * Start an upload; caller feeds file bytes with write()/end().
- * fields: {chat_id, caption, ...}. file: {field, filename, mime, size}.
- * Returns {promise, write, end, abort}.
+ * Start an upload; caller feeds file bytes with write()/nextFile()/end().
+ * fields: {chat_id, caption, ...}. file: {field, filename, mime, size} or an
+ * array of such objects for multi-file methods (sendMediaGroup).
+ * Returns {promise, write, nextFile, end, abort}.
  */
 function baleStartUpload(token, method, fields, file, subBudget) {
   const body = baleMultipartBody(fields, file);
@@ -181,6 +227,7 @@ function baleStartUpload(token, method, fields, file, subBudget) {
   return {
     promise: wrapped,
     write: (c) => body.write(c),
+    nextFile: () => body.nextFile(),
     end: () => body.end(),
     abort: (e) => body.abort(e),
   };

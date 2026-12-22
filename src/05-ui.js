@@ -728,6 +728,12 @@ async function handleApi(request, env, path) {
   if (path === 'channels/del') {
     state.channels = (state.channels || []).filter((c) => c.id !== body.id);
     await saveState(env, state);
+    try {
+      await env.MIRROR.delete('cur:' + body.id);
+      await env.MIRROR.delete('hmap:' + body.id);
+    } catch (e) {
+      /* best effort */
+    }
     return jsonResp({ ok: true });
   }
 
