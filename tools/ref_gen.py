@@ -50,6 +50,10 @@ reqs["getFilePhoto"] = F.upload.GetFileRequest(
     offset=1048576, limit=1048576, precise=True)
 reqs["logOut"] = F.auth.LogOutRequest()
 reqs["getUsersSelf"] = F.users.GetUsersRequest(id=[T.InputUserSelf()])
+reqs["getChannelMessages"] = F.channels.GetMessagesRequest(
+    channel=T.InputChannel(channel_id=123456, access_hash=789),
+    id=[T.InputMessageID(id=7), T.InputMessageID(id=8)])
+reqs["getMessages"] = F.messages.GetMessagesRequest(id=[T.InputMessageID(id=7)])
 
 for name, obj in reqs.items():
     out["requests"][name] = hx(obj._bytes())
@@ -63,6 +67,9 @@ out["requests"]["inputPhotoFileLocation"] = hx(T.InputPhotoFileLocation(
     id=11, access_hash=22, file_reference=b"\xaa\xbb", thumb_size="y")._bytes())
 out["requests"]["inputDocumentFileLocation"] = hx(T.InputDocumentFileLocation(
     id=11, access_hash=22, file_reference=b"\xaa\xbb", thumb_size="")._bytes())
+out["requests"]["inputChannel"] = hx(T.InputChannel(channel_id=123456, access_hash=789)._bytes())
+out["requests"]["inputMessageID"] = hx(T.InputMessageID(id=7)._bytes())
+out["requests"]["inputChannelEmpty"] = hx(T.InputChannelEmpty()._bytes())
 out["requests"]["eitaaAppInfo"] = hx(app_info._bytes())
 out["requests"]["eitaaObject"] = hx(F.EitaaObjectRequest(
     token="TOK", imei="IMEI", packed_data=bytes.fromhex(out["requests"]["sendCode"]),
@@ -112,6 +119,28 @@ resps["accountPassword"] = T.account.Password(
     secure_random=b"\x09" * 8)
 resps["authSignUpRequired"] = T.auth.AuthorizationSignUpRequired()
 
+# edit / delete sync + album fixtures
+msgTextEdit = T.Message(id=10, peer_id=T.PeerChannel(channel_id=1), date=1700000000,
+                        message="\u0645\u062a\u0646 \u0648\u06cc\u0631\u0627\u06cc\u0634\u200c\u0634\u062f\u0647",
+                        edit_date=1700000500)
+albumAEdit = T.Message(id=30, peer_id=T.PeerChannel(channel_id=1), date=1700000000,
+                       message="\u06a9\u067e\u0634\u0646 \u062a\u0627\u0632\u0647", grouped_id=777,
+                       edit_date=1700000600, media=T.MessageMediaPhoto(photo=photo))
+resps["channelMessagesEdit"] = T.messages.ChannelMessages(
+    pts=30, count=2, messages=[msgTextEdit, albumAEdit], chats=[channel], users=[])
+resps["channelMessagesDelete"] = T.messages.ChannelMessages(
+    pts=31, count=2,
+    messages=[T.MessageEmpty(id=10, peer_id=T.PeerChannel(channel_id=1)),
+              T.MessageEmpty(id=30, peer_id=T.PeerChannel(channel_id=1))],
+    chats=[channel], users=[])
+
+albumA = T.Message(id=30, peer_id=T.PeerChannel(channel_id=1), date=1700000000,
+                   message="\u06a9\u067e\u0634\u0646", grouped_id=777,
+                   media=T.MessageMediaPhoto(photo=photo))
+albumB = T.Message(id=31, peer_id=T.PeerChannel(channel_id=1), date=1700000001,
+                   message="", grouped_id=777, media=T.MessageMediaDocument(document=doc))
+resps["messagesAlbum"] = T.messages.Messages(messages=[albumA, albumB], chats=[channel], users=[])
+
 for name, obj in resps.items():
     out["responses"][name] = hx(obj._bytes())
 
@@ -151,6 +180,25 @@ out["expected"] = {
                         "algo_": "passwordKdfAlgoSHA256SHA256PBKDF2HMACSHA512iter100000SHA256ModPow",
                         "algo_g": 3, "srp_B_len": 256},
     "authSignUpRequired": {"_": "auth.authorizationSignUpRequired"},
+    "channelMessagesEdit": {
+        "_": "messages.channelMessages", "pts": 30, "n": 2,
+        "m1_id": 10, "m1_text": "\u0645\u062a\u0646 \u0648\u06cc\u0631\u0627\u06cc\u0634\u200c\u0634\u062f\u0647",
+        "m1_edit_date": 1700000500,
+        "m2_id": 30, "m2_text": "\u06a9\u067e\u0634\u0646 \u062a\u0627\u0632\u0647",
+        "m2_edit_date": 1700000600, "m2_grouped": "777", "m2_media": "messageMediaPhoto",
+    },
+    "channelMessagesDelete": {
+        "_": "messages.channelMessages", "pts": 31, "n": 2,
+        "m1_": "messageEmpty", "m1_id": 10,
+        "m2_": "messageEmpty", "m2_id": 30,
+    },
+    "messagesAlbum": {
+        "_": "messages.messages", "n": 2,
+        "m1_id": 30, "m1_text": "\u06a9\u067e\u0634\u0646", "m1_grouped": "777",
+        "m1_media": "messageMediaPhoto",
+        "m2_id": 31, "m2_text": "", "m2_grouped": "777", "m2_media": "messageMediaDocument",
+        "m2_doc_id": "999", "m2_doc_size": 300000,
+    },
 }
 
 out["imei"] = {"phone": "989121234567", "now_ms": 1700000000000,
