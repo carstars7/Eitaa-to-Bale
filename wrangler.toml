@@ -1,0 +1,18 @@
+# Eitaa-to-Bale — Cloudflare Worker configuration
+# راهنمای فارسی راه‌اندازی: GUIDE_FA.md
+
+name = "eitaa-to-bale"
+main = "worker/worker.js"
+compatibility_date = "2026-11-01"
+
+# اجرای خودکار هر ۱ دقیقه (تاخیر همیشه زیر ۵ دقیقه می‌ماند)
+[triggers]
+crons = ["* * * * *"]
+
+# فضای ذخیره‌سازی وضعیت (نشست ایتا، کانال‌ها، جای پیام‌ها)
+# شناسه‌ی زیر را بعد از اجرای دستور:
+#   npx wrangler kv namespace create MIRROR
+# با شناسه‌ی چاپ‌شده جایگزین کنید.
+[[kv_namespaces]]
+binding = "MIRROR"
+id = "YOUR_KV_NAMESPACE_ID"
